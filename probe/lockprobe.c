@@ -479,15 +479,18 @@ static void run_platform_checks(void) {
     // The prototype's waiting thread blocks in LockFileEx() on a duplicate
     // of the caller's handle. libuv opens files without FILE_FLAG_OVERLAPPED,
     // and Windows runs I/O on such a file one call at a time. Do other calls
-    // on the caller's handle wait for the blocked lock?
+    // on the caller's handle wait for the blocked lock? Stat and read do,
+    // which Node.js documents as a Windows limitation; unlock and try-lock
+    // don't.
     static const struct {
       int op;
+      int blocks;
       const char* name;
     } ops[] = {
-        {IO_STAT, "stat on the waiting handle doesn't block"},
-        {IO_READ, "read on the waiting handle doesn't block"},
-        {IO_UNLOCK, "unlock on the waiting handle doesn't block"},
-        {IO_TRY_LOCK, "try-lock on the waiting handle doesn't block"},
+        {IO_STAT, 1, "stat on the waiting handle blocks (documented)"},
+        {IO_READ, 1, "read on the waiting handle blocks (documented)"},
+        {IO_UNLOCK, 0, "unlock on the waiting handle doesn't block"},
+        {IO_TRY_LOCK, 0, "try-lock on the waiting handle doesn't block"},
     };
     // Static, so threads still blocked when this scope ends don't write to
     // freed stack memory.
@@ -510,7 +513,7 @@ static void run_platform_checks(void) {
       args[i].result = 12345;
       threads[i] = CreateThread(NULL, 0, io_thread, &args[i], 0, NULL);
       DWORD r = WaitForSingleObject(threads[i], 1000);
-      report(r == WAIT_OBJECT_0, ops[i].name, "%s, result %lu",
+      report((r != WAIT_OBJECT_0) == ops[i].blocks, ops[i].name, "%s, result %lu",
              r == WAIT_OBJECT_0 ? "returned" : "still blocked after 1s",
              args[i].result);
     }
