@@ -10,6 +10,9 @@
 //
 // Usage: lockprobe [dir]     run all checks, using files in dir (default ".")
 //        lockprobe hold FILE (internal) lock FILE, print "held", wait forever
+//        lockprobe inherit-try|inherit-unlock|inherit-hold HANDLE
+//                            (internal, Windows) use a handle inherited from
+//                            the parent, print the result
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -64,10 +67,25 @@ typedef HANDLE file_t;
 #define LOCK_OFFSET_LOW 0xFFFFFFFEu
 #define LOCK_OFFSET_HIGH 0x7FFFFFFFu
 
-// Like libuv's fs__open() for 'r+' (or 'a' when append is set).
-static file_t open_file(int append) {
-  DWORD access = FILE_GENERIC_READ | FILE_GENERIC_WRITE;
-  if (append) {
+// Node.js open flags, opened the way libuv's fs__open() opens them.
+enum { OPEN_RW, OPEN_APPEND_RW, OPEN_APPEND, OPEN_READ };
+
+// OPEN_RW is 'r+', OPEN_APPEND_RW is 'a+', OPEN_APPEND is 'a' (write-only),
+// and OPEN_READ is 'r'.
+static file_t open_file(int mode) {
+  DWORD access;
+  switch (mode) {
+    case OPEN_READ:
+      access = FILE_GENERIC_READ;
+      break;
+    case OPEN_APPEND:
+      access = FILE_GENERIC_WRITE;
+      break;
+    default:
+      access = FILE_GENERIC_READ | FILE_GENERIC_WRITE;
+      break;
+  }
+  if (mode == OPEN_APPEND || mode == OPEN_APPEND_RW) {
     access &= ~FILE_WRITE_DATA;
     access |= FILE_APPEND_DATA;
   }
@@ -161,6 +179,99 @@ typedef struct {
 static DWORD WINAPI wait_thread(LPVOID p) {
   wait_arg* arg = (wait_arg*)p;
   arg->result = lock_range(arg->h, 1, 1, LOCK_OFFSET_LOW, LOCK_OFFSET_HIGH, 1, 0);
+  return 0;
+}
+
+// One call on a handle, run on its own thread so a call that blocks can be
+// detected with a timeout instead of hanging the probe.
+enum { IO_STAT, IO_READ, IO_UNLOCK, IO_TRY_LOCK };
+
+typedef struct {
+  file_t h;
+  int op;
+  DWORD result;
+} io_arg;
+
+static DWORD WINAPI io_thread(LPVOID p) {
+  io_arg* arg = (io_arg*)p;
+  switch (arg->op) {
+    case IO_STAT: {
+      BY_HANDLE_FILE_INFORMATION fi;
+      arg->result = GetFileInformationByHandle(arg->h, &fi) ? 0 : GetLastError();
+      break;
+    }
+    case IO_READ: {
+      char c;
+      DWORD n;
+      OVERLAPPED ov = range(0, 0);
+      arg->result = ReadFile(arg->h, &c, 1, &n, &ov) ? 0 : GetLastError();
+      break;
+    }
+    case IO_UNLOCK:
+      arg->result = unlock(arg->h);
+      break;
+    default:
+      arg->result = try_lock(arg->h, 0);
+      break;
+  }
+  return 0;
+}
+
+// Starts this program as a child that inherits h, and returns the first line
+// it prints.
+static PROCESS_INFORMATION start_inheritor(const char* mode, file_t h,
+                                           char* line, size_t size) {
+  char cmd[8192];
+  snprintf(cmd, sizeof(cmd), "\"%s\" %s %llu", self, mode,
+           (unsigned long long)(ULONG_PTR)h);
+  SECURITY_ATTRIBUTES sa = {sizeof(sa), NULL, TRUE};
+  HANDLE out_read, out_write;
+  CreatePipe(&out_read, &out_write, &sa, 0);
+  SetHandleInformation(out_read, HANDLE_FLAG_INHERIT, 0);
+  STARTUPINFOA si;
+  memset(&si, 0, sizeof(si));
+  si.cb = sizeof(si);
+  si.dwFlags = STARTF_USESTDHANDLES;
+  si.hStdOutput = out_write;
+  si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+  PROCESS_INFORMATION pi;
+  if (!CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
+    fprintf(stderr, "CreateProcess failed: %lu\n", GetLastError());
+    exit(100);
+  }
+  CloseHandle(out_write);
+  size_t len = 0;
+  while (len + 1 < size) {
+    DWORD n = 0;
+    if (!ReadFile(out_read, line + len, 1, &n, NULL) || n == 0) break;
+    if (line[len] == '\n') break;
+    len += n;
+  }
+  line[len] = '\0';
+  CloseHandle(out_read);
+  return pi;
+}
+
+static void stop_child(PROCESS_INFORMATION pi) {
+  TerminateProcess(pi.hProcess, 1);
+  WaitForSingleObject(pi.hProcess, INFINITE);
+  CloseHandle(pi.hProcess);
+  CloseHandle(pi.hThread);
+}
+
+// The child side of start_inheritor().
+static int inheritor(const char* mode, const char* handle) {
+  file_t h = (file_t)(ULONG_PTR)strtoull(handle, NULL, 10);
+  if (strcmp(mode, "inherit-try") == 0) {
+    printf("%lu\n", try_lock(h, 1));
+  } else if (strcmp(mode, "inherit-unlock") == 0) {
+    printf("%lu\n", unlock(h));
+  } else {
+    printf("ready\n");
+    fflush(stdout);
+    Sleep(INFINITE);
+  }
+  fflush(stdout);
   return 0;
 }
 
@@ -302,12 +413,22 @@ static void run_platform_checks(void) {
   }
 
   {
-    // fs.open(path, 'a') gives append-only access.
-    file_t a = open_file(1);
-    err = try_lock(a, 1);
-    info("lock on append-only handle ('a')", "LockFileEx -> %lu", err);
-    unlock(a);
-    close_file(a);
+    // Which Node.js open flags give a handle that can lock? LockFileEx()
+    // needs read or write data access. 'a' is write-only, and libuv swaps
+    // its FILE_WRITE_DATA for FILE_APPEND_DATA, so it has neither.
+    static const struct {
+      int mode;
+      const char* name;
+    } modes[] = {{OPEN_READ, "lock on read-only handle ('r')"},
+                 {OPEN_APPEND, "lock on append-only handle ('a')"},
+                 {OPEN_APPEND_RW, "lock on read-append handle ('a+')"}};
+    for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
+      file_t a = open_file(modes[i].mode);
+      err = try_lock(a, 1);
+      info(modes[i].name, "LockFileEx -> %lu", err);
+      unlock(a);
+      close_file(a);
+    }
   }
 
   {
@@ -352,6 +473,107 @@ static void run_platform_checks(void) {
     CloseHandle(t);
     close_file(a);
     close_file(b);
+  }
+
+  {
+    // The prototype's waiting thread blocks in LockFileEx() on a duplicate
+    // of the caller's handle. libuv opens files without FILE_FLAG_OVERLAPPED,
+    // and Windows runs I/O on such a file one call at a time. Do other calls
+    // on the caller's handle wait for the blocked lock?
+    static const struct {
+      int op;
+      const char* name;
+    } ops[] = {
+        {IO_STAT, "stat on the waiting handle doesn't block"},
+        {IO_READ, "read on the waiting handle doesn't block"},
+        {IO_UNLOCK, "unlock on the waiting handle doesn't block"},
+        {IO_TRY_LOCK, "try-lock on the waiting handle doesn't block"},
+    };
+    // Static, so threads still blocked when this scope ends don't write to
+    // freed stack memory.
+    static io_arg args[sizeof(ops) / sizeof(ops[0])];
+    static io_arg control;
+    HANDLE threads[sizeof(ops) / sizeof(ops[0])];
+    file_t a = open_file(OPEN_RW), b = open_file(OPEN_RW),
+           c = open_file(OPEN_RW), dup;
+    DWORD n = 0;
+    WriteFile(a, "data", 4, &n, NULL);
+    try_lock(a, 1);
+    HANDLE proc = GetCurrentProcess();
+    DuplicateHandle(proc, b, proc, &dup, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    wait_arg w = {dup, 12345};
+    HANDLE wt = CreateThread(NULL, 0, wait_thread, &w, 0, NULL);
+    Sleep(200);
+    for (size_t i = 0; i < sizeof(ops) / sizeof(ops[0]); i++) {
+      args[i].h = b;
+      args[i].op = ops[i].op;
+      args[i].result = 12345;
+      threads[i] = CreateThread(NULL, 0, io_thread, &args[i], 0, NULL);
+      DWORD r = WaitForSingleObject(threads[i], 1000);
+      report(r == WAIT_OBJECT_0, ops[i].name, "%s, result %lu",
+             r == WAIT_OBJECT_0 ? "returned" : "still blocked after 1s",
+             args[i].result);
+    }
+    // For comparison: a separately opened handle is a different file object.
+    control.h = c;
+    control.op = IO_STAT;
+    control.result = 12345;
+    HANDLE ct = CreateThread(NULL, 0, io_thread, &control, 0, NULL);
+    DWORD r = WaitForSingleObject(ct, 1000);
+    info("stat on another handle during the wait", "%s, result %lu",
+         r == WAIT_OBJECT_0 ? "returned" : "still blocked after 1s",
+         control.result);
+    unlock(a);
+    WaitForSingleObject(wt, 5000);
+    for (size_t i = 0; i < sizeof(ops) / sizeof(ops[0]); i++) {
+      WaitForSingleObject(threads[i], 5000);
+      CloseHandle(threads[i]);
+    }
+    WaitForSingleObject(ct, 5000);
+    CloseHandle(ct);
+    CloseHandle(wt);
+    close_file(dup);
+    close_file(a);
+    close_file(b);
+    close_file(c);
+  }
+
+  {
+    // A child process that inherits the locking handle shares its file
+    // object. Can it lock or unlock through it, and does the lock outlive
+    // the locking process closing its handle while the child keeps one?
+    char line[64];
+    file_t h = open_file(OPEN_RW), other = open_file(OPEN_RW);
+    SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+    try_lock(h, 1);
+
+    PROCESS_INFORMATION pi = start_inheritor("inherit-try", h, line, sizeof(line));
+    WaitForSingleObject(pi.hProcess, 5000);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    info("child locks through the inherited handle", "LockFileEx -> %s", line);
+
+    pi = start_inheritor("inherit-unlock", h, line, sizeof(line));
+    WaitForSingleObject(pi.hProcess, 5000);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    err = try_lock(other, 1);
+    info("child unlocks through the inherited handle",
+         "UnlockFileEx -> %s; lock afterwards %s", line,
+         err == 0 ? "released" : "still held");
+    if (err == 0) {
+      unlock(other);
+      try_lock(h, 1);
+    }
+
+    pi = start_inheritor("inherit-hold", h, line, sizeof(line));
+    close_file(h);
+    err = try_lock(other, 1);
+    info("parent closes, child keeps the inherited handle",
+         "lock %s (LockFileEx -> %lu)", err == 0 ? "released" : "still held",
+         err);
+    stop_child(pi);
+    close_file(other);
   }
 
   {
@@ -579,6 +801,35 @@ static void run_platform_checks(void) {
   }
 
   {
+    // A child process that shares the open file keeps the lock after the
+    // parent closes its fd, until the child closes it too.
+    int fds[2];
+    if (pipe(fds) != 0) exit(100);
+    file_t a = open_file(0), b = open_file(0);
+    try_lock(a, 1);
+    pid_t pid = fork();
+    if (pid == 0) {
+      close(fds[0]);
+      if (write(fds[1], "r", 1) != 1) _exit(1);
+      for (;;) pause();
+    }
+    close(fds[1]);
+    char c;
+    if (read(fds[0], &c, 1) != 1) exit(100);
+    close(fds[0]);
+    close_file(a);
+    err = try_lock(b, 1);
+    report(err == EWOULDBLOCK, "child sharing the fd keeps the lock",
+           "after parent closes, flock -> %s", strerror(err));
+    kill(pid, SIGKILL);
+    waitpid(pid, NULL, 0);
+    err = try_lock(b, 1);
+    report(err == 0, "lock is released once the child exits too",
+           "flock -> %d", err);
+    close_file(b);
+  }
+
+  {
     pid_t pid = start_holder(0);
     file_t b = open_file(0);
     err = try_lock(b, 1);
@@ -608,6 +859,11 @@ int main(int argc, char** argv) {
     return hold(0);
 #endif
   }
+#ifdef _WIN32
+  if (argc == 3 && strncmp(argv[1], "inherit-", 8) == 0) {
+    return inheritor(argv[1], argv[2]);
+  }
+#endif
 #ifndef _WIN32
   if (argc == 3 && strcmp(argv[1], "hold-posix") == 0) {
     snprintf(path, sizeof(path), "%s", argv[2]);
